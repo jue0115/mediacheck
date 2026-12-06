@@ -18,9 +18,9 @@ elif cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/rou
 else
 	useNICDS='-4'
 fi
-if cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 'geosite:google' | grep -q 'IPv6'; then
+if cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 '"geosite:google"' | grep -q 'IPv6'; then
 	useNICYB='-6'
-elif cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 'geosite:google' | grep -q 'IPv4'; then
+elif cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 '"geosite:google"' | grep -q 'IPv4'; then
 	useNICYB='-4'
 else
 	useNICYB='-4'
@@ -31,6 +31,17 @@ elif cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/rou
 	useNICAI='-4'
 else
 	useNICAI='-4'
+fi
+checkGemini=0
+if [ -f /etc/XrayR/config.yml ] && [ -f /etc/XrayR/route.json ] && grep -q 'RouteConfigPath' /etc/XrayR/config.yml && grep -qi 'gemini' /etc/XrayR/route.json; then
+	checkGemini=1
+	if grep -B 1 -i 'gemini' /etc/XrayR/route.json | grep -q 'IPv6'; then
+		useNICGM='-6'
+	else
+		useNICGM='-4'
+	fi
+else
+	useNICGM='-4'
 fi
 
 function Test_Netflix() {
@@ -115,19 +126,19 @@ function Test_Disney() {
 
 function Test_Google() {
    local GG_result=$(curl "${CURL_OPTS[@]}" $useNICYB --user-agent "${UA_Browser}" -sSL -H "Accept-Language: en" -b "YSC=ZyA1G52eg5M; VISITOR_PRIVACY_METADATA=CgJERRIA; CONSENT=PENDING+115; SOCS=CAISOAgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwOTE3LjA5X3AwGgV6aC1DTiACGgYIgI-uqAY; GPS=1; VISITOR_INFO1_LIVE=H3oPP45EiqU; PREF=f4=4000000&tz=Asia.Shanghai" "https://www.youtube.com/premium" 2>&1)
-   if [[ "$GG_result" == "curl"* ]]; then
+   if [[ "$GG_result" == "curl"* ]] || [ -z "$GG_result" ]; then
       echo -n -e "\r Google$useNICYB: Failed(Network Connection) \n"
       return 0
    fi
-   local isCN=$(echo $GG_result | grep 'www.google.cn')
+   local isCN=$(echo "$GG_result" | grep 'www.google.cn')
    if [ -n "$isCN" ]; then
       echo -n -e "\r Google$useNICYB: No(CN) \n"
       return 0
    fi
-   local isNotAvailable=$(echo $GG_result | grep 'Premium is not available in your country')
+   local isNotAvailable=$(echo "$GG_result" | grep -i 'Premium is not available in your country')
    # local region=$(echo $GG_result | grep "countryCode" | sed 's/.*"countryCode"//' | cut -f2 -d'"')
    # local isAvailable=$(echo $GG_result | egrep '/month|/.month')
-   local region=$(echo $GG_result | grep -woP '"INNERTUBE_CONTEXT_GL"\s{0,}:\s{0,}"\K[^"]+' | tail -n 1)
+   local region=$(echo "$GG_result" | grep -woP '"INNERTUBE_CONTEXT_GL"\s{0,}:\s{0,}"\K[^"]+' | tail -n 1)
    # local isAvailable=$(echo $GG_result | grep -i 'ad-free')
    if [ -n "$isNotAvailable" ]; then
       echo -n -e "\r Google$useNICYB: No($region) \n"
@@ -156,6 +167,26 @@ function Test_Openai() {
    fi
 }
 
+function Test_Gemini() {
+   local tmpresult=$(curl "${CURL_OPTS[@]}" $useNICGM --user-agent "${UA_Browser}" -sSL "https://gemini.google.com" 2>&1)
+   if [[ "$tmpresult" == "curl"* ]] || [ -z "$tmpresult" ]; then
+      echo -n -e "\r Gemini$useNICGM: Failed(Network Connection) \n"
+      return 0
+   fi
+   local result=$(echo "$tmpresult" | grep -qE '45631641(,null,|\\?":)true' && echo "Yes" || echo "")
+   local countrycode=$(echo "$tmpresult" | grep -o ',2,1,200,"[A-Z]\{3\}"' | sed 's/,2,1,200,"//;s/"//' | tail -n 1)
+   if [ -n "$result" ] && [ -n "$countrycode" ]; then
+      echo -n -e "\r Gemini$useNICGM: $countrycode \n"
+      return 1
+   elif [ -n "$result" ]; then
+      echo -n -e "\r Gemini$useNICGM: Yes \n"
+      return 1
+   else
+      echo -n -e "\r Gemini$useNICGM: No \n"
+      return 0
+   fi
+}
+
 function Loop() {
    local max_retries=30
    local i=1
@@ -165,6 +196,7 @@ function Loop() {
       Test_Google
       Test_Disney
       Test_Openai
+      [ "$checkGemini" -eq 1 ] && Test_Gemini
       return 0
    fi
 
@@ -184,6 +216,7 @@ function Loop() {
          Test_Google
          Test_Disney
          Test_Openai
+         [ "$checkGemini" -eq 1 ] && Test_Gemini
          break
       else
          # 切换 IP
@@ -214,6 +247,8 @@ elif [ "$1" = "google" ];then
    Test_Google
 elif [ "$1" = "openai" ];then
    Test_Openai
+elif [ "$1" = "gemini" ];then
+   Test_Gemini
 elif [ "$1" = "loop" ];then
    Loop
 else
@@ -221,4 +256,5 @@ else
    Test_Disney
    Test_Google
    Test_Openai
+   [ "$checkGemini" -eq 1 ] && Test_Gemini
 fi
