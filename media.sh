@@ -4,49 +4,129 @@ UA_Browser="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 CURL_OPTS=(--retry 2 --max-time 10 --retry-max-time 20)
 DisneyCountryList='HK TW US JP SG AU TR CA CO NZ KR GB DE BR SE'
 netname=`ip a | grep  'WARP\|wgcf' | awk 'NR==1 {print $2}' | cut -d':' -f1`
-if cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 'geosite:netflix' | grep -q 'IPv6'; then
-	useNICNF='-6'
-elif cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 'geosite:netflix' | grep -q 'IPv4'; then
-	useNICNF='-4'
-else
-	useNICNF='-4'
-fi
-if cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 'geosite:disney' | grep -q 'IPv6'; then
-	useNICDS='-6'
-elif cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 'geosite:disney' | grep -q 'IPv4'; then
-	useNICDS='-4'
-else
-	useNICDS='-4'
-fi
-if cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 '"geosite:google"' | grep -q 'IPv6'; then
-	useNICYB='-6'
-elif cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 '"geosite:google"' | grep -q 'IPv4'; then
-	useNICYB='-4'
-else
-	useNICYB='-4'
-fi
-if cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 'domain:openai.com' | grep -q 'IPv6'; then
-	useNICAI='-6'
-elif cat /etc/XrayR/config.yml | grep -q 'RouteConfigPath' && cat /etc/XrayR/route.json | grep -B 1 'domain:openai.com' | grep -q 'IPv4'; then
-	useNICAI='-4'
-else
-	useNICAI='-4'
-fi
+XRAYR_CONFIG="${XRAYR_CONFIG:-/etc/XrayR/config.yml}"
+useNICNF='-4'; curlNF=(-4)
+useNICDS='-4'; curlDS=(-4)
+useNICYB='-4'; curlYB=(-4)
+useNICAI='-4'; curlAI=(-4)
+useNICGM='-4'; curlGM=(-4)
 checkGemini=0
-if [ -f /etc/XrayR/config.yml ] && [ -f /etc/XrayR/route.json ] && grep -q 'RouteConfigPath' /etc/XrayR/config.yml && grep -qi 'gemini' /etc/XrayR/route.json; then
-	checkGemini=1
-	if grep -B 1 -i 'gemini' /etc/XrayR/route.json | grep -q 'IPv6'; then
-		useNICGM='-6'
-	else
-		useNICGM='-4'
-	fi
-else
-	useNICGM='-4'
-fi
+
+function Init_Routes() {
+   local py_cmd=""
+   if command -v python3 >/dev/null 2>&1 && python3 -c "" >/dev/null 2>&1; then
+      py_cmd=python3
+   elif command -v python >/dev/null 2>&1 && python -c "" >/dev/null 2>&1; then
+      py_cmd=python
+   else
+      return 0
+   fi
+   [ -f "$XRAYR_CONFIG" ] || return 0
+
+   local route_lines
+   route_lines=$("$py_cmd" - "$XRAYR_CONFIG" <<'PYEOF' 2>/dev/null
+from __future__ import print_function
+import json, os, sys
+
+cfg_path = sys.argv[1]
+route_path = ""
+outbound_path = ""
+with open(cfg_path, "r") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "#" in line:
+            line = line.split("#", 1)[0].strip()
+        if line.startswith("RouteConfigPath:"):
+            route_path = line.split(":", 1)[1].strip().strip("'\"")
+        elif line.startswith("OutboundConfigPath:"):
+            outbound_path = line.split(":", 1)[1].strip().strip("'\"")
+
+if not route_path or not os.path.isfile(route_path):
+    sys.exit(0)
+if not outbound_path:
+    outbound_path = os.path.join(os.path.dirname(cfg_path), "custom_outbound.json")
+
+with open(route_path, "r") as f:
+    rules = json.load(f).get("rules", [])
+
+outbounds = {}
+if os.path.isfile(outbound_path):
+    with open(outbound_path, "r") as f:
+        odata = json.load(f)
+    olist = odata if isinstance(odata, list) else odata.get("outbounds", [])
+    for ob in olist:
+        tag = ob.get("tag")
+        if tag:
+            outbounds[tag] = ob
+
+matchers = [
+    ("NF", lambda d: "netflix" in d.lower()),
+    ("DS", lambda d: "disney" in d.lower()),
+    ("YB", lambda d: d == "geosite:google"),
+    ("AI", lambda d: "openai" in d.lower()),
+    ("GM", lambda d: "gemini" in d.lower()),
+]
+
+for svc, pred in matchers:
+    tag = ""
+    for rule in rules:
+        domains = rule.get("domain") or []
+        if any(pred(d) for d in domains):
+            tag = rule.get("outboundTag", "")
+            break
+    if not tag:
+        print("%s\t-4\t0\t" % svc)
+        continue
+    ob = outbounds.get(tag, {})
+    proto = str(ob.get("protocol", "")).lower()
+    servers = (ob.get("settings") or {}).get("servers") or []
+    if proto == "socks" and servers:
+        srv = servers[0]
+        addr = str(srv.get("address", ""))
+        port = srv.get("port", "")
+        if addr and port != "":
+            if ":" in addr and not addr.startswith("["):
+                addr = "[%s]" % addr
+            users = srv.get("users") or []
+            u = users[0] if users else {}
+            user = u.get("user", "")
+            pwd = u.get("pass", "")
+            proxy = "%s:%s@%s:%s" % (user, pwd, addr, port) if (user or pwd) else "%s:%s" % (addr, port)
+            print("%s\t-S5\t1\t%s" % (svc, proxy))
+            continue
+    ds = str((ob.get("settings") or {}).get("domainStrategy", ""))
+    label = "-6" if ("IPv6" in tag or ds == "UseIPv6") else "-4"
+    print("%s\t%s\t1\t" % (svc, label))
+PYEOF
+   ) || return 0
+
+   local svc label matched proxy
+   while IFS=$'\t' read -r svc label matched proxy; do
+      [ -n "$svc" ] || continue
+      proxy=${proxy%$'\r'}
+      local args=("$label")
+      if [ "$label" = "-S5" ] && [ -n "$proxy" ]; then
+         args=(--socks5-hostname "$proxy")
+      elif [ "$label" = "-S5" ]; then
+         label='-4'
+         args=(-4)
+      fi
+      case "$svc" in
+         NF) useNICNF="$label"; curlNF=("${args[@]}") ;;
+         DS) useNICDS="$label"; curlDS=("${args[@]}") ;;
+         YB) useNICYB="$label"; curlYB=("${args[@]}") ;;
+         AI) useNICAI="$label"; curlAI=("${args[@]}") ;;
+         GM) useNICGM="$label"; curlGM=("${args[@]}"); [ "$matched" = "1" ] && checkGemini=1 ;;
+      esac
+   done <<< "$route_lines"
+}
+Init_Routes
 
 function Test_Netflix() {
-   local tmpresult1=$(curl "${CURL_OPTS[@]}" $useNICNF --user-agent "${UA_Browser}" -fsL "https://www.netflix.com/title/81280792" 2>&1)
-   local tmpresult2=$(curl "${CURL_OPTS[@]}" $useNICNF --user-agent "${UA_Browser}" -fsL "https://www.netflix.com/title/70143836" 2>&1)
+   local tmpresult1=$(curl "${CURL_OPTS[@]}" "${curlNF[@]:-$useNICNF}" --user-agent "${UA_Browser}" -fsL "https://www.netflix.com/title/81280792" 2>&1)
+   local tmpresult2=$(curl "${CURL_OPTS[@]}" "${curlNF[@]:-$useNICNF}" --user-agent "${UA_Browser}" -fsL "https://www.netflix.com/title/70143836" 2>&1)
    local result1=$(echo "$tmpresult1" | grep -oP '"metaData":\{[^}]*"isAvailable":\K(true|false)' | tail -n 1)
    local result2=$(echo "$tmpresult2" | grep -oP '"metaData":\{[^}]*"isAvailable":\K(true|false)' | tail -n 1)
    if [[ "$result1" == "false" ]] && [[ "$result2" == "false" ]]; then
@@ -79,11 +159,11 @@ function Test_Disney() {
       echo -n -e "\r Disney$useNICDS: Failed (Python not found; install python3) \n"
       return 0
    fi
-   local PreAssertion=$(curl "${CURL_OPTS[@]}" $useNICDS --user-agent "${UA_Browser}" -s -X POST "https://disney.api.edge.bamgrid.com/devices" -H "authorization: Bearer ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84" -H "content-type: application/json; charset=UTF-8" -d '{"deviceFamily":"browser","applicationRuntime":"chrome","deviceProfile":"windows","attributes":{}}' 2>&1)
+   local PreAssertion=$(curl "${CURL_OPTS[@]}" "${curlDS[@]:-$useNICDS}" --user-agent "${UA_Browser}" -s -X POST "https://disney.api.edge.bamgrid.com/devices" -H "authorization: Bearer ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84" -H "content-type: application/json; charset=UTF-8" -d '{"deviceFamily":"browser","applicationRuntime":"chrome","deviceProfile":"windows","attributes":{}}' 2>&1)
    local assertion=$(echo $PreAssertion | "$python_cmd" -m json.tool 2> /dev/null | grep assertion | cut -f4 -d'"')
-   local PreDisneyCookie=$(curl "${CURL_OPTS[@]}" $useNICDS -s "https://raw.githubusercontent.com/lmc999/RegionRestrictionCheck/main/cookies" | sed -n '1p')
+   local PreDisneyCookie=$(curl "${CURL_OPTS[@]}" "${curlDS[@]:-$useNICDS}" -s "https://raw.githubusercontent.com/lmc999/RegionRestrictionCheck/main/cookies" | sed -n '1p')
    local disneycookie=$(echo $PreDisneyCookie | sed "s/DISNEYASSERTION/${assertion}/g")
-   local TokenContent=$(curl "${CURL_OPTS[@]}" $useNICDS --user-agent "${UA_Browser}" -s -X POST "https://disney.api.edge.bamgrid.com/token" -H "authorization: Bearer ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84" -d "$disneycookie")
+   local TokenContent=$(curl "${CURL_OPTS[@]}" "${curlDS[@]:-$useNICDS}" --user-agent "${UA_Browser}" -s -X POST "https://disney.api.edge.bamgrid.com/token" -H "authorization: Bearer ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84" -d "$disneycookie")
    local isBanned=$(echo $TokenContent | "$python_cmd" -m json.tool 2> /dev/null | grep 'forbidden-location')
    local is403=$(echo $TokenContent | grep '403 ERROR')
 
@@ -92,11 +172,11 @@ function Test_Disney() {
       return 0
    fi
 
-   local fakecontent=$(curl "${CURL_OPTS[@]}" $useNICDS -s "https://raw.githubusercontent.com/lmc999/RegionRestrictionCheck/main/cookies" | sed -n '8p')
+   local fakecontent=$(curl "${CURL_OPTS[@]}" "${curlDS[@]:-$useNICDS}" -s "https://raw.githubusercontent.com/lmc999/RegionRestrictionCheck/main/cookies" | sed -n '8p')
    local refreshToken=$(echo $TokenContent | "$python_cmd" -m json.tool 2> /dev/null | grep 'refresh_token' | awk '{print $2}' | cut -f2 -d'"')
    local disneycontent=$(echo $fakecontent | sed "s/ILOVEDISNEY/${refreshToken}/g")
-   local tmpresult=$(curl "${CURL_OPTS[@]}" $useNICDS --user-agent "${UA_Browser}" -X POST -sSL "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql" -H "authorization: ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84" -d "$disneycontent" 2>&1)
-   local previewcheck=$(curl "${CURL_OPTS[@]}" $useNICDS -s -o /dev/null -L -w '%{url_effective}\n' "https://disneyplus.com" | grep preview)
+   local tmpresult=$(curl "${CURL_OPTS[@]}" "${curlDS[@]:-$useNICDS}" --user-agent "${UA_Browser}" -X POST -sSL "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql" -H "authorization: ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84" -d "$disneycontent" 2>&1)
+   local previewcheck=$(curl "${CURL_OPTS[@]}" "${curlDS[@]:-$useNICDS}" -s -o /dev/null -L -w '%{url_effective}\n' "https://disneyplus.com" | grep preview)
    local isUnabailable=$(echo $previewcheck | grep 'unavailable')	
 
    if [[ "$tmpresult" == "curl"* ]];then
@@ -125,7 +205,7 @@ function Test_Disney() {
 }
 
 function Test_Google() {
-   local GG_result=$(curl "${CURL_OPTS[@]}" $useNICYB --user-agent "${UA_Browser}" -sSL -H "Accept-Language: en" -b "YSC=ZyA1G52eg5M; VISITOR_PRIVACY_METADATA=CgJERRIA; CONSENT=PENDING+115; SOCS=CAISOAgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwOTE3LjA5X3AwGgV6aC1DTiACGgYIgI-uqAY; GPS=1; VISITOR_INFO1_LIVE=H3oPP45EiqU; PREF=f4=4000000&tz=Asia.Shanghai" "https://www.youtube.com/premium" 2>&1)
+   local GG_result=$(curl "${CURL_OPTS[@]}" "${curlYB[@]:-$useNICYB}" --user-agent "${UA_Browser}" -sSL -H "Accept-Language: en" -b "YSC=ZyA1G52eg5M; VISITOR_PRIVACY_METADATA=CgJERRIA; CONSENT=PENDING+115; SOCS=CAISOAgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwOTE3LjA5X3AwGgV6aC1DTiACGgYIgI-uqAY; GPS=1; VISITOR_INFO1_LIVE=H3oPP45EiqU; PREF=f4=4000000&tz=Asia.Shanghai" "https://www.youtube.com/premium" 2>&1)
    if [[ "$GG_result" == "curl"* ]] || [ -z "$GG_result" ]; then
       echo -n -e "\r Google$useNICYB: Failed(Network Connection) \n"
       return 0
@@ -153,10 +233,10 @@ function Test_Google() {
 }
 
 function Test_Openai() {
-   local result1=$(curl "${CURL_OPTS[@]}" $useNICAI -sS "https://chat.openai.com/auth/login" | egrep 'you have been blocked|If you are using a VPN')
+   local result1=$(curl "${CURL_OPTS[@]}" "${curlAI[@]:-$useNICAI}" -sS "https://chat.openai.com/auth/login" | egrep 'you have been blocked|If you are using a VPN')
    # local result2=$(curl "${CURL_OPTS[@]}" $useNICAI -sI "https://chat.openai.com/auth/login" | grep 'HTTP/2 200')
-   local result3=$(curl "${CURL_OPTS[@]}" $useNICAI -fsL --write-out %{http_code} --output /dev/null "https://chat.openai.com/public-api/conversation_limit" 2>&1)
-   local region=$(curl "${CURL_OPTS[@]}" $useNICAI -sS https://chat.openai.com/cdn-cgi/trace | grep "loc=" | awk -F= '{print $2}' | tail -n 1)
+   local result3=$(curl "${CURL_OPTS[@]}" "${curlAI[@]:-$useNICAI}" -fsL --write-out %{http_code} --output /dev/null "https://chat.openai.com/public-api/conversation_limit" 2>&1)
+   local region=$(curl "${CURL_OPTS[@]}" "${curlAI[@]:-$useNICAI}" -sS https://chat.openai.com/cdn-cgi/trace | grep "loc=" | awk -F= '{print $2}' | tail -n 1)
    # if [ -z "$result1" ] && [ -n "$result2" ] && [ "$result3" != "403" ]; then
    if [ -z "$result1" ] ; then
       echo -n -e "\r OpenAI$useNICAI: $region \n"
@@ -168,7 +248,7 @@ function Test_Openai() {
 }
 
 function Test_Gemini() {
-   local tmpresult=$(curl "${CURL_OPTS[@]}" $useNICGM --user-agent "${UA_Browser}" -sSL "https://gemini.google.com" 2>&1)
+   local tmpresult=$(curl "${CURL_OPTS[@]}" "${curlGM[@]:-$useNICGM}" --user-agent "${UA_Browser}" -sSL "https://gemini.google.com" 2>&1)
    if [[ "$tmpresult" == "curl"* ]] || [ -z "$tmpresult" ]; then
       echo -n -e "\r Gemini$useNICGM: Failed(Network Connection) \n"
       return 0
