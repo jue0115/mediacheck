@@ -253,12 +253,16 @@ function Test_Gemini() {
       echo -n -e "\r Gemini$useNICGM: Failed(Network Connection) \n"
       return 0
    fi
-   local result=$(echo "$tmpresult" | grep -qE '45631641(,null,|\\?":)true' && echo "Yes" || echo "")
+   # 45631641 removed from live HTML (2026-12); prefer country code and keep 45617354/45631641 fallback.
    local countrycode=$(echo "$tmpresult" | grep -o ',2,1,200,"[A-Z]\{3\}"' | sed 's/,2,1,200,"//;s/"//' | tail -n 1)
-   if [ -n "$result" ] && [ -n "$countrycode" ]; then
+   if [ -n "$countrycode" ]; then
+      if [[ "$countrycode" =~ ^(CHN|MAC|RUS|BLR|IRN|PRK|SYR|CUB|AFG)$ ]]; then
+         echo -n -e "\r Gemini$useNICGM: No($countrycode) \n"
+         return 0
+      fi
       echo -n -e "\r Gemini$useNICGM: $countrycode \n"
       return 1
-   elif [ -n "$result" ]; then
+   elif echo "$tmpresult" | grep -qE '(45631641|45617354)(,null,|\\?":)true'; then
       echo -n -e "\r Gemini$useNICGM: Yes \n"
       return 1
    else
