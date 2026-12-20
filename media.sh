@@ -248,7 +248,13 @@ function Test_Openai() {
 }
 
 function Test_Gemini() {
-   local tmpresult=$(curl "${CURL_OPTS[@]}" "${curlGM[@]:-$useNICGM}" --user-agent "${UA_Browser}" -sSL "https://gemini.google.com" 2>&1)
+   local cj=$(mktemp)
+   local tmpresult=$(curl "${CURL_OPTS[@]}" "${curlGM[@]:-$useNICGM}" -c "$cj" -b "$cj" --user-agent "${UA_Browser}" -sSL "https://gemini.google.com" 2>&1)
+   rm -f "$cj"
+   if [[ "$tmpresult" == *"curl: (47)"* ]] || [[ "$tmpresult" == *"redirects followed"* ]]; then
+      echo -n -e "\r Gemini$useNICGM: CAPTCHA \n"
+      return 0
+   fi
    if [[ "$tmpresult" == "curl"* ]] || [ -z "$tmpresult" ]; then
       echo -n -e "\r Gemini$useNICGM: Failed(Network Connection) \n"
       return 0
@@ -262,6 +268,9 @@ function Test_Gemini() {
       fi
       echo -n -e "\r Gemini$useNICGM: $countrycode \n"
       return 1
+   elif echo "$tmpresult" | grep -qiE 'sorry/index|unusual traffic'; then
+      echo -n -e "\r Gemini$useNICGM: CAPTCHA \n"
+      return 0
    elif echo "$tmpresult" | grep -qE '(45631641|45617354)(,null,|\\?":)true'; then
       echo -n -e "\r Gemini$useNICGM: Yes \n"
       return 1
